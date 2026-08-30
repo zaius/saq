@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import logging
+import time
 import typing as t
 import unittest
 
-from aiohttp.test_utils import TestClient, TestServer
+from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 
 from saq.job import Status
-from saq.web.aiohttp import create_app
+from saq.web.aiohttp import create_app, exceptions
 from saq.worker import Worker
 from tests.helpers import cleanup_queue, create_redis_queue
 
@@ -92,3 +93,48 @@ class TestAiohttpWeb(unittest.IsolatedAsyncioTestCase):
 
         await job.refresh()
         self.assertEqual(job.status, Status.ABORTED)
+
+    async def test_job_filters(self) -> None:
+        queued = await self.queue1.enqueue("echo", a="queued")
+        pending = await self.queue1.enqueue("echo", a="pending", scheduled=time.time() + 60)
+        complete = await self.queue1.enqueue("echo", a="complete")
+        failed = await self.queue1.enqueue("echo", a="failed")
+        assert queued is not None
+        assert pending is not None
+        assert complete is not None
+        assert failed is not None
+        await complete.finish(Status.COMPLETE)
+        await failed.finish(Status.FAILED, error="failed")
+
+        expected = {
+            "pending": {pending.key},
+            "queued": {queued.key},
+            "active": set(),
+            "complete": {complete.key},
+            "failed": {failed.key},
+        }
+        for job_filter, keys in expected.items():
+            resp = await self.client.get(f"/api/queues/{self.queue1.name}?filter={job_filter}")
+            self.assertEqual(self.status_code(resp), 200)
+            data = await self.json(resp)
+            self.assertEqual({job["key"] for job in data["queue"]["jobs"]}, keys)
+            if job_filter == "queued":
+                self.assertEqual(data["queue"]["jobs"][0]["kwargs"], repr({"a": "queued"}))
+
+    async def test_missing_job_is_not_found(self) -> None:
+        resp = await self.client.get(f"/api/queues/{self.queue1.name}/jobs/missing")
+        self.assertEqual(self.status_code(resp), 404)
+
+    async def test_unknown_filter_is_bad_request(self) -> None:
+        resp = await self.client.get(f"/api/queues/{self.queue1.name}?filter=unknown")
+        self.assertEqual(self.status_code(resp), 400)
+
+
+class TestAiohttpExceptions(unittest.IsolatedAsyncioTestCase):
+    async def test_unexpected_errors_keep_their_exception_type(self) -> None:
+        async def fail(_request: t.Any) -> t.Any:
+            raise RuntimeError("dashboard bug")
+
+        request = make_mocked_request("GET", "/api/queues")
+        with self.assertRaisesRegex(RuntimeError, "dashboard bug"):
+            await exceptions(request, fail)

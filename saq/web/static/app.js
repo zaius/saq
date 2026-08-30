@@ -8,6 +8,7 @@ const patch = snabbdom.init([
 const h = snabbdom.h
 
 let container = document.getElementById("app")
+let job_filter = "current"
 
 const render = function(vnode) {
   patch(container, vnode)
@@ -89,17 +90,49 @@ const button = function(children, handler, data) {
 
 const link = function(data, children) {
   const href = _rp + data.props.href
-  const handler = function(event) {
+  const handler = async function(event) {
     event.preventDefault()
-    page(href).then(view => render(view))
     window.history.pushState(null, null, href)
     event.target.blur()
+
+    if (data.state) {
+      render(await page(href, data.state))
+    }
+
+    const view = await page(href)
+    if (window.location.pathname === href) render(view)
   }
 
   return h("a", Object.assign({ on: { click: handler } }, data, { props: { href } }), children)
 }
 
 const format_time = time => time ? new Date(time).toLocaleString() : ""
+
+const job_filters = {
+  current: "Current",
+  pending: "Pending / scheduled",
+  queued: "Queued",
+  active: "In progress",
+  complete: "Completed",
+  failed: "Failed / aborted",
+}
+
+const filter_button = function(value) {
+  return h("a", {
+    attrs: {
+      role: "button",
+      "aria-current": job_filter === value ? "true" : "false",
+    },
+    style: { marginRight: ".5rem", marginBottom: ".5rem" },
+    on: {
+      click: event => {
+        event.preventDefault()
+        job_filter = value
+        renderPage()
+      },
+    },
+  }, job_filters[value])
+}
 
 const home_view = function(data) {
   return h("div", [
@@ -129,7 +162,7 @@ const home_view = function(data) {
 
 const job_headers = () => [
   h("th", "Function"),
-  h("th", "Args"),
+  h("th", "Arguments"),
   h("th", "Queued"),
   h("th", "Started"),
   h("td", "Completed"),
@@ -138,7 +171,7 @@ const job_headers = () => [
 
 const job_columns = job => [
   h("td", job.function),
-  h("td", job.kwargs),
+  h("td", h("code", job.kwargs || "")),
   h("td", format_time(job.queued)),
   h("td", format_time(job.started)),
   h("td", format_time(job.completed)),
@@ -189,11 +222,15 @@ const queue_view = function(data, queue_name) {
       )),
     ]),
     h("h2", "Jobs"),
+    h("div", Object.keys(job_filters).map(filter_button)),
     h("table", { attrs: { role: "grid" } }, [
       h("thead", h("tr", [h("th", "Key"), ...job_headers()])),
       h("tbody", queue.jobs.map(job =>
         h("tr", [
-          link({ props: { href: resolve(R.job, { queue_id: queue_name, job_id: job.key }) } }, h("td", job.key)),
+          h("td", link({
+            props: { href: resolve(R.job, { queue_id: queue_name, job_id: job.key }) },
+            state: { job },
+          }, job.key)),
           ...job_columns(job),
         ])
       )),
@@ -270,13 +307,14 @@ routes = Object.keys(routes)
     };
   })
 
-const page = async function(p) {
+const page = async function(p, initial_data) {
   p ||= window.location.pathname
   const route = routes.find(route => p.match(route.path))
   let view = error_view("404 not found")
   if (route) {
     const api = p.startsWith(_rp) && (p.length === _rp.length || p[_rp.length] === '/') ? p.slice(_rp.length) : p
-    const data = await get(route.data || api)
+    const request_path = route.view === queue_view ? `${api}?filter=${job_filter}` : api
+    const data = initial_data || await get(route.data || request_path)
     const args = p.match(route.path).slice(1)
     view = data.error ? error_view(data.error) : route.view(data, ...args)
   }
@@ -293,4 +331,8 @@ const page = async function(p) {
 }
 
 renderPage()
-setInterval(_ => renderPage(), 2000)
+setInterval(_ => {
+  const is_job = window.location.pathname.includes("/jobs/")
+  const is_terminal_filter = ["complete", "failed"].includes(job_filter)
+  if (!is_job && !is_terminal_filter) renderPage()
+}, 5000)

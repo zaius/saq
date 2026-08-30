@@ -18,7 +18,7 @@ from starlette.types import Scope
 from saq.job import Job
 from saq.queue import Queue
 from saq.types import QueueInfo
-from saq.web.common import STATIC_PATH, job_dict, render
+from saq.web.common import JOB_FILTERS, STATIC_PATH, job_dict, queue_info, render
 
 QUEUES: dict[str, Queue] = {}
 ROOT_PATH: str = ""
@@ -64,7 +64,10 @@ async def queues_(request: Request) -> JSONResponse:
     response: dict[str, QueueInfo | list[QueueInfo]] = {}
 
     if queue_name:
-        response["queue"] = await _get_queue(queue_name).info(jobs=True)
+        job_filter = request.query_params.get("filter", "current")
+        if job_filter not in JOB_FILTERS:
+            raise HTTPException(status_code=400, detail=f"Unknown job filter: {job_filter}")
+        response["queue"] = await queue_info(_get_queue(queue_name), job_filter)
     else:
         response["queues"] = await _get_all_info()
 
@@ -102,13 +105,16 @@ async def _get_all_info() -> list[QueueInfo]:
 
 
 def _get_queue(queue_name: str) -> Queue:
-    return QUEUES[queue_name]
+    try:
+        return QUEUES[queue_name]
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail=f"Queue {queue_name} not found") from error
 
 
 async def _get_job(queue_name: str, job_key: str) -> Job:
     job = await _get_queue(queue_name).job(job_key)
     if not job:
-        raise ValueError(f"Job {job_key} not found")
+        raise HTTPException(status_code=404, detail=f"Job {job_key} not found")
     return job
 
 

@@ -4,17 +4,13 @@ Built-in AIOHttp webserver, activated with --web param to worker.
 
 from __future__ import annotations
 
-import logging
 import os
-import traceback
 import typing as t
 
 from aiohttp import web
 
 from saq.queue import Queue
-from saq.web.common import STATIC_PATH, job_dict, render
-
-logger = logging.getLogger(__name__)
+from saq.web.common import JOB_FILTERS, STATIC_PATH, job_dict, queue_info, render
 
 if t.TYPE_CHECKING:
     from aiohttp.typedefs import Handler
@@ -37,7 +33,10 @@ async def queues_(request: Request) -> Response:
     response: dict[str, QueueInfo | list[QueueInfo]] = {}
 
     if queue_name:
-        response["queue"] = await _get_queue(request, queue_name).info(jobs=True)
+        job_filter = request.query.get("filter", "current")
+        if job_filter not in JOB_FILTERS:
+            raise web.HTTPBadRequest(reason=f"Unknown job filter: {job_filter}")
+        response["queue"] = await queue_info(_get_queue(request, queue_name), job_filter)
     else:
         response["queues"] = await _get_all_info(request)
 
@@ -77,7 +76,10 @@ async def _get_all_info(request: Request) -> list[QueueInfo]:
 
 
 def _get_queue(request: Request, queue_name: str) -> Queue:
-    return request.app[QUEUES_KEY][queue_name]
+    try:
+        return request.app[QUEUES_KEY][queue_name]
+    except KeyError as error:
+        raise web.HTTPNotFound(reason=f"Queue {queue_name} not found") from error
 
 
 async def _get_job(request: Request) -> Job:
@@ -86,21 +88,18 @@ async def _get_job(request: Request) -> Job:
 
     job = await _get_queue(request, queue_name).job(job_key)
     if not job:
-        raise ValueError(f"Job {job_key} not found")
+        raise web.HTTPNotFound(reason=f"Job {job_key} not found")
     return job
 
 
 @web.middleware
 async def exceptions(request: Request, handler: Handler) -> StreamResponse:
-    if request.path.startswith("/api"):
-        try:
-            resp = await handler(request)
-            return resp
-        except Exception:  # noqa: BLE001
-            error = traceback.format_exc()
-            logger.error(error)
-            return web.json_response({"error": error})
-    return await handler(request)
+    try:
+        return await handler(request)
+    except web.HTTPException as error:
+        if not request.path.startswith("/api"):
+            raise
+        return web.json_response({"error": error.reason}, status=error.status)
 
 
 async def shutdown(app: Application) -> None:
